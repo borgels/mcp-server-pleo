@@ -47,7 +47,7 @@ Uses `pleo_create_tag`.
 | Area | What the assistant can do |
 |---|---|
 | Spending | Search expenses with all of Pleo's filters; totals per account, team, tag, merchant, month or employee |
-| Receipts | Find missing receipts; attach a receipt to a card purchase |
+| Receipts | Find missing receipts; open a receipt; attach a receipt to a card purchase |
 | Month end | What stands in the way of the export; export jobs and their items |
 | Vendors, tags, teams | Read; create, update, archive and delete what has no history |
 | Bookkeeping setup | Chart of accounts, VAT codes and bookkeeping categories: read, create, update, and delete what has no history |

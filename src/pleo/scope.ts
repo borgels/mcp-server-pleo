@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { FileLinkRequest, FileLinkResult } from '../attachments.js';
 import type { SecretRedactor } from '../upstream-http.js';
 
 /**
@@ -63,7 +64,17 @@ export interface CallScope {
   readonly requestId?: string;
   /** The prefixed names of the tools the instance offers; search_capabilities lists only these. */
   readonly offeredTools?: ReadonlySet<string>;
+  /** True in a gateway call: a tool that shows a file answers with the host's link, never with Pleo's. */
+  readonly gateway?: boolean;
+  /**
+   * The host's file links for this call (src/attachments.ts), bound to the tool being called. Absent when the host
+   * gave no `fileLinks`: a tool that shows a file is then refused in the gateway.
+   */
+  readonly fileLinks?: CallFileLinks;
 }
+
+/** The host's fileLinks for one call: the gateway adds the tool's name and checks the request. */
+export type CallFileLinks = (file: Omit<FileLinkRequest, 'tool'>) => Promise<FileLinkResult>;
 
 export const TOOL_PREFIX = 'pleo_';
 
@@ -141,4 +152,14 @@ export function currentCallContext(): CallContext {
 /** The tools the gateway instance whose call is in progress offers, or undefined (the MCP server: all of them). */
 export function currentOfferedTools(): ReadonlySet<string> | undefined {
   return callScope.getStore()?.offeredTools;
+}
+
+/** Whether a gateway call is in progress (false on the MCP server). */
+export function inGatewayCall(): boolean {
+  return callScope.getStore()?.gateway === true;
+}
+
+/** The host's file links for the gateway call in progress, or undefined. */
+export function currentFileLinks(): CallFileLinks | undefined {
+  return callScope.getStore()?.fileLinks;
 }

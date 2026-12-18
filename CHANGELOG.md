@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.10.0 (2026-12-18)
+
+### Receipts as files
+
+- `get_receipt` in the gateway answers with a short-lived link from the host
+  (the new `fileLinks` option) instead of Pleo's own signed link to the file,
+  and shows a small image of the receipt (`shown`): the receipt itself when
+  it is a JPEG or PNG of at most 100 KB, else Pleo's thumbnail of it. When the
+  link is opened, the new `gateway.openFile('get_receipt', ids, context)`
+  reads the receipt again and streams the file from Pleo's file storage,
+  checked and audited as a call of `get_receipt`. Pleo's file link gets no
+  credentials, only https is followed and a redirect is refused. Without
+  `fileLinks` the gateway refuses `get_receipt` before anything is sent;
+  `search_receipts` in the gateway leaves Pleo's links out. On the MCP server
+  `get_receipt` answers as before. `fileType` also takes `SOURCE`.
+- `attach_receipt` takes one file as `fileName`, `contentBase64` and
+  `contentType`, and its catalog entry has the `file` mark that names them,
+  so a host can fill them itself. `receipts` (up to 5 base64 files) still
+  works, also in the rows of `attach_receipts`. Every file is checked with
+  `decodeFileInput` before anything is sent: strict base64, at most 10 MB,
+  PDF, PNG, JPEG or HEIC by its first bytes, and a given `contentType` must
+  name the same type. A bad file in one row of `attach_receipts` stops the
+  whole batch before anything is sent.
+- The shared `src/attachments.ts` and its test come from the server template
+  (0.10.0).
+- Pleo's public API has no endpoint for a receipt on an out-of-pocket
+  expense; receipts go on card purchases only (`/v2/accounting-entries:enrich`).
+
 ## 0.9.1 (2026-12-02)
 
 ### Fixed

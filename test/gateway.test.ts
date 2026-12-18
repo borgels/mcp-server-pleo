@@ -356,7 +356,13 @@ describe('Pleo gateway upstream requests', () => {
       seen.push(`${init?.method ?? 'GET'} ${decodeURIComponent(new URL(String(url)).pathname)}`);
       return pleoLike(url, init);
     });
-    const gateway = createPleoGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl, policy: { enableWrites: true } });
+    const gateway = createPleoGateway({
+      apiKey: KEY,
+      baseUrl: BASE,
+      fetchImpl,
+      policy: { enableWrites: true },
+      fileLinks: async () => ({ url: 'https://host.example.test/file/abc', expiresAt: '2026-12-18T12:15:00Z' }),
+    });
 
     for (const entry of pleoToolCatalog) {
       seen.length = 0;

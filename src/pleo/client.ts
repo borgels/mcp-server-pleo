@@ -130,6 +130,48 @@ export class PleoClient {
     return nestedFailuresAsStatus(await readResponseBody(response, request.method)) as T;
   }
 
+  /**
+   * Open a file at a link Pleo gave (a receipt's `url`, signed and short-lived, on Pleo's file storage) as a stream.
+   * The request carries no credentials, so Pleo's key never leaves for that host; only https is followed (loopback
+   * http for local mocks), a redirect is refused, and the link is never quoted in an error. Nothing is read here:
+   * the body is passed on as it arrives.
+   */
+  async openFileLink(link: unknown): Promise<{ body: ReadableStream<Uint8Array>; contentType?: string; sizeBytes?: number }> {
+    let url: URL;
+    try {
+      if (typeof link !== 'string' || link === '') throw new Error('no link');
+      url = new URL(link);
+    } catch {
+      throw new Error('Pleo gave no usable link to the file.');
+    }
+    // Loopback http only when the API itself is on loopback (local mocks and tests), never next to the real API.
+    const loopbackAllowed = isLocalHost(new URL(this.baseUrl).hostname) && url.protocol === 'http:' && isLocalHost(url.hostname);
+    if (!(url.protocol === 'https:' || loopbackAllowed) || url.username || url.password) {
+      throw new Error('Pleo gave a link to the file that is not https; it is not opened.');
+    }
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      throw transportError(error, 'GET', this.timeoutMs);
+    }
+    if (isRedirect(response.status) || !response.ok || !response.body) {
+      await discardBody(response);
+      throw new Error(`Pleo's file storage did not give the file (HTTP ${response.status}).`);
+    }
+    const contentType = cleanContentType(response.headers.get('content-type'));
+    const length = Number(response.headers.get('content-length') ?? '');
+    return {
+      body: response.body,
+      ...(contentType ? { contentType } : {}),
+      ...(Number.isSafeInteger(length) && length >= 0 && response.headers.has('content-length') ? { sizeBytes: length } : {}),
+    };
+  }
+
   private authorizationHeader(): string {
     if (this.accessToken) {
       return `Bearer ${this.accessToken}`;
@@ -265,6 +307,13 @@ function appendQueryValue(searchParams: URLSearchParams, key: string, value: unk
   }
 
   searchParams.append(key, String(value));
+}
+
+/** A MIME type without parameters, lower-cased, or undefined when it is not a plain `type/subtype`. */
+export function cleanContentType(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const type = value.split(';')[0]!.trim().toLowerCase();
+  return /^[a-z]+\/[a-z0-9.+-]+$/.test(type) ? type : undefined;
 }
 
 function trimTrailingSlash(value: string): string {
