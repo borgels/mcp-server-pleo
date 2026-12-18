@@ -187,10 +187,13 @@ when it returns one.
 - Tags: `pleo_create_tag_group`, `pleo_update_tag_group`,
   `pleo_delete_tag_group`, `pleo_create_tag`, `pleo_update_tag`,
   `pleo_archive_tags`, `pleo_delete_tag`.
-- Receipts: `pleo_attach_receipt` attaches receipt files and tags to a card
-  purchase that Pleo finds from the amount, currency, card's last four
-  digits, merchant and time; without a match the receipt goes to the
-  receipt inbox.
+- Receipts: `pleo_attach_receipt` attaches a receipt file (PDF, PNG, JPEG or
+  HEIC, at most 10 MB, as base64 in `contentBase64` with `fileName` and
+  `contentType`; or up to 5 files in `receipts`) and tags to a card purchase
+  that Pleo finds from the amount, currency, card's last four digits,
+  merchant and time; without a match the receipt goes to the receipt inbox.
+  Every file is checked before anything is sent. Pleo's API has no endpoint
+  for a receipt on an out-of-pocket expense.
 - Changes in batch: `pleo_create_vendors`, `pleo_update_vendors`,
   `pleo_create_tags`, `pleo_update_tags` (up to 200 rows each) and
   `pleo_attach_receipts` (up to 20 rows) take `items` and do per row what

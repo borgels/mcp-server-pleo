@@ -53,6 +53,24 @@ export class SecretRedactor {
     return false;
   }
 
+  /**
+   * Whether the text contains a whole secret in one of its forms (raw, URL-encoded, JSON-escaped). For bytes that are
+   * not text, such as a file or an image, where a short piece of a secret occurs by chance.
+   */
+  matchesWhole(text: string): boolean {
+    for (const secret of this.secrets) {
+      if (text.includes(secret)) return true;
+    }
+    return false;
+  }
+
+  /** The length of the longest form of a secret, or 0 when there is none. */
+  longestSecret(): number {
+    let longest = 0;
+    for (const secret of this.secrets) longest = Math.max(longest, secret.length);
+    return longest;
+  }
+
   /** Every secret value, and every run of text covered by a piece of one, replaced with ‹redacted›. */
   redact(value: string): string {
     let result = value;

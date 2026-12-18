@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod/v4';
 import {
@@ -20,12 +21,25 @@ import {
   type InstancePolicy,
   type ResolvedInstancePolicy,
 } from './pleo/scope.js';
-import { registerPleoTools } from './tools/pleo.js';
+import { registerPleoTools, runAuditedTool } from './tools/pleo.js';
 import { fixedOutputs, withheldBatchResult, withheldResult } from './fallbacks.js';
 import { batchChangedNothing, MAX_BATCH_ITEMS } from './batch.js';
 import { BATCH_TOOLS, batchOutcomeOf, type BatchToolName } from './tools/pleo-batches.js';
 import { admitsKey, keyRefusedText, leaksSecret, sealedError } from './key-admission.js';
 import { basicCredential, REDACTION_MARKER, SecretRedactor } from './upstream-http.js';
+import {
+  FILE_LINK_REFUSED,
+  fileLinkIdsInForm,
+  imagesOf,
+  isFileType,
+  safeFileName,
+  type FileLinkRequest,
+  type FileLinkResult,
+  type FileLinks,
+  type InlineImage,
+} from './attachments.js';
+import { openReceipt, RECEIPT_FILE_MARK, type OpenedReceipt } from './tools/pleo-receipts.js';
+import type { CallFileLinks } from './pleo/scope.js';
 
 /**
  * Embeddable entry point (package export `./gateway`): an embedding host,
@@ -55,6 +69,19 @@ import { basicCredential, REDACTION_MARKER, SecretRedactor } from './upstream-ht
 export type { AuditSink, InstancePolicy } from './pleo/scope.js';
 export { GatewayConfigError } from './pleo/scope.js';
 export { MAX_BATCH_ITEMS } from './batch.js';
+export {
+  FILE_LINKS_UNAVAILABLE,
+  FILE_LINK_REFUSED,
+  FILE_TYPES,
+  MAX_INLINE_IMAGE_BYTES,
+  decodeFileInput,
+  type FileInput as GatewayFileInput,
+  type FileLinkRequest,
+  type FileLinkResult,
+  type FileLinks,
+  type FileReference as GatewayFileReference,
+  type FileType as GatewayFileType,
+} from './attachments.js';
 export type { BatchItemOutcome as GatewayBatchItemOutcome, BatchOutcome as GatewayBatchOutcome, BatchStatus as GatewayBatchStatus } from './batch.js';
 
 /**
@@ -74,6 +101,38 @@ export interface GatewayBatch {
   readonly rowTool: string;
   readonly itemLogFields: readonly string[];
 }
+
+/**
+ * A tool that puts a file into Pleo (src/attachments.ts): `field` is the input field that takes the file as standard
+ * base64, `nameField` and `typeField` the fields for its name and MIME type, all strings in the input schema.
+ * `maxBytes` is the largest file, decoded, and `types` the accepted types by short name (keys of FILE_TYPES). A host
+ * can fill the fields itself, for example with a file it copies from another system; the server checks the file
+ * again (decodeFileInput).
+ */
+export interface GatewayFileField {
+  readonly field: string;
+  readonly nameField?: string;
+  readonly typeField?: string;
+  readonly maxBytes: number;
+  readonly types: readonly string[];
+}
+
+/** An image in an answer (`shown`): base64 JPEG or PNG of at most MAX_INLINE_IMAGE_BYTES, passed on as it is. */
+export type GatewayImageContent = InlineImage;
+
+/**
+ * An opened file, or the error result that stopped it. `body` streams the bytes from Pleo's file storage as they
+ * arrive (nothing is buffered); it errors with a fixed text of ours when the bytes hold the API key.
+ */
+export type GatewayOpenedFile =
+  | { ok: true; body: ReadableStream<Uint8Array>; fileName: string; contentType: string; sizeBytes?: number }
+  | { ok: false; result: GatewayToolResult };
+
+/** The ids of a file could not be passed to the host. Fixed texts: they never repeat the ids. */
+const FILE_LINK_IDS_REFUSED = 'The file cannot be linked: its ids are not short, plain values.';
+const FILE_LINK_KEY_REFUSED = 'The file cannot be linked: its details match the key of this instance.';
+/** A file stream stopped because its bytes hold the API key. */
+export const STREAM_KEY_REFUSED = 'The file was stopped: it holds the key of this instance.';
 
 export type GatewayRiskLevel = 'read' | 'write' | 'destructive';
 export type GatewayJsonValue =
@@ -99,6 +158,8 @@ export interface GatewayToolDefinition {
   outputSchema?: GatewayJsonObject;
   /** Present on a batch tool only (see GatewayBatch). */
   batch?: GatewayBatch;
+  /** Present on a tool that puts a file into Pleo only (see GatewayFileField). */
+  file?: GatewayFileField;
 }
 
 /**
@@ -110,6 +171,12 @@ export type GatewayFailure = FailureMetadata;
 
 export interface GatewayToolResult {
   content: Array<{ type: 'text'; text: string }>;
+  /**
+   * A small image the answer shows (a receipt that is a small JPEG or PNG, or Pleo's thumbnail of it), in MCP content
+   * form, for the host to put after `content` in the answer it passes on. Absent on other answers and on errors. Image
+   * data is never redacted or changed: an image whose bytes hold the whole key is left out.
+   */
+  shown?: Array<{ type: 'text'; text: string } | GatewayImageContent>;
   structuredContent?: GatewayJsonValue;
   isError?: boolean;
   /** On an error result from Pleo only: its HTTP status and request id (see GatewayFailure). */
@@ -146,6 +213,8 @@ export interface GatewayToolCatalogEntry {
   readonly outputSchema?: { readonly [key: string]: GatewayReadonlyJsonValue };
   /** Present on a batch tool only (see GatewayBatch). */
   readonly batch?: GatewayBatch;
+  /** Present on a tool that puts a file into Pleo only (see GatewayFileField). */
+  readonly file?: GatewayFileField;
   /** Every Pleo request the tool may make. Empty for a tool that does not call Pleo. */
   readonly upstream: readonly GatewayUpstreamOperation[];
   /**
@@ -169,6 +238,13 @@ export interface PleoGatewayOptions
    * serving several tenants should always pass it.
    */
   policy?: InstancePolicy;
+  /**
+   * Short-lived file links (src/attachments.ts). get_receipt calls it with the tool's gateway name, the receipt's ids
+   * and its name, type and size, and answers with the host's https link and its expiry instead of Pleo's own link to
+   * the file. When the link is opened, the host streams the file with `openFile` and the same tool and ids. Without a
+   * hook get_receipt is refused (FILE_LINKS_UNAVAILABLE).
+   */
+  fileLinks?: FileLinks;
 }
 
 const get = (path: string): GatewayUpstreamOperation => ({ method: 'GET', path });
@@ -192,6 +268,8 @@ const GATEWAY_TOOLS: ReadonlyArray<{
   broad?: boolean;
   /** A batch tool: its name in BATCH_TOOLS (src/tools/pleo-batches.ts). */
   batch?: BatchToolName;
+  /** A tool that puts a file into Pleo: the fields that take it (see GatewayFileField). */
+  file?: GatewayFileField;
 }> = [
   {
     name: 'search_capabilities',
@@ -349,7 +427,7 @@ const GATEWAY_TOOLS: ReadonlyArray<{
   {
     name: 'get_receipt',
     title: 'Get Pleo receipt',
-    description: 'One receipt with a short-lived link to the file.',
+    description: 'One receipt with a short-lived link to the file; a small image of it is shown.',
     riskLevel: 'read',
     summary: 'Pleo receipt.',
     upstream: [get('/v1/accounting-entries/:id/receipts/:id')],
@@ -548,10 +626,11 @@ const GATEWAY_TOOLS: ReadonlyArray<{
   {
     name: 'attach_receipt',
     title: 'Attach receipt to Pleo card purchase',
-    description: 'Attach receipts and tags to a card purchase.',
+    description: 'Attach a receipt file (PDF, PNG, JPEG or HEIC, at most 10 MB) and tags to a card purchase.',
     riskLevel: 'write',
     summary: 'Pleo receipt handled.',
     upstream: [post('/v2/accounting-entries:enrich')],
+    file: RECEIPT_FILE_MARK,
   },
   {
     name: 'create_team',
@@ -812,8 +891,37 @@ function definition(tool: (typeof GATEWAY_TOOLS)[number]): GatewayToolDefinition
     inputSchema: toJsonSchema(registered.inputSchema),
     ...(registered.outputSchema ? { outputSchema: toJsonSchema(registered.outputSchema, 'output') } : {}),
     ...(tool.batch ? { batch: gatewayBatch(tool.name, tool.batch, registered.inputSchema) } : {}),
+    ...(tool.file ? { file: gatewayFile(tool.name, tool.file, registered.inputSchema) } : {}),
   };
 }
+
+/** The catalog's file entry, checked against the input schema: every field it names is a string there. */
+function gatewayFile(name: string, file: GatewayFileField, inputSchema: z.ZodType): GatewayFileField {
+  if (!Number.isSafeInteger(file.maxBytes) || file.maxBytes < 1) {
+    throw new Error(`${name}: file.maxBytes must be a positive whole number of bytes.`);
+  }
+  if (file.types.length === 0 || !file.types.every(isFileType)) {
+    throw new Error(`${name}: file.types must name at least one type of FILE_TYPES.`);
+  }
+  const properties = (toJsonSchema(inputSchema).properties ?? {}) as Record<string, { type?: unknown }>;
+  for (const field of [file.field, file.nameField, file.typeField]) {
+    if (field !== undefined && properties[field]?.type !== 'string') {
+      throw new Error(`${name}: the file field ${field} must be a string in the input schema.`);
+    }
+  }
+  return {
+    field: file.field,
+    ...(file.nameField === undefined ? {} : { nameField: file.nameField }),
+    ...(file.typeField === undefined ? {} : { typeField: file.typeField }),
+    maxBytes: file.maxBytes,
+    types: [...file.types],
+  };
+}
+
+/** The tools that show a file, and how the gateway's openFile opens it (the tool's own input as the file's ids). */
+const FILE_OPENERS: ReadonlyMap<string, (client: PleoClient, ids: Record<string, unknown>) => Promise<OpenedReceipt>> = new Map([
+  [`${TOOL_PREFIX}get_receipt`, (client: PleoClient, ids: Record<string, unknown>) => openReceipt(client, ids as Parameters<typeof openReceipt>[1])],
+]);
 
 /** The catalog's batch entry, checked against the input schema: the limit it names is the one the schema enforces. */
 function gatewayBatch(name: string, batch: BatchToolName, inputSchema: z.ZodType): GatewayBatch {
@@ -924,6 +1032,7 @@ export function createPleoGateway(options: PleoGatewayOptions) {
 function buildPleoGateway(options: PleoGatewayOptions, apiKey: string, redactor: SecretRedactor) {
   const {
     policy: hostPolicy,
+    fileLinks: hostLinks,
     apiKey: _key,
     baseUrl,
     // Not a gateway option: dropped even when a host passes it.
@@ -945,6 +1054,53 @@ function buildPleoGateway(options: PleoGatewayOptions, apiKey: string, redactor:
   const offeredTools: ReadonlySet<string> = new Set(
     GATEWAY_TOOL_NAMES.filter(name => !policy?.disabledTools.has(name)),
   );
+  if (hostLinks !== undefined && typeof hostLinks !== 'function') {
+    throw new GatewayConfigError('fileLinks must be a function');
+  }
+
+  /**
+   * The host's fileLinks for one call of `toolName`: the request gets the tool's gateway name, the ids are checked
+   * (1 to 8 short, plain values) and the name made safe, and a request that holds a piece of the key is never sent.
+   * The host's answer is reduced to its url and expiry; an error from the host becomes our fixed text.
+   */
+  const fileLinksFor = (toolName: unknown): CallFileLinks | undefined => {
+    const host = hostLinks;
+    if (!host) return undefined;
+    const tool = typeof toolName === 'string' ? canonicalToolName(toolName).slice(TOOL_PREFIX.length) : '';
+    return async file => {
+      const ids = fileLinkIdsInForm(file?.ids);
+      if (!ids) throw new Error(FILE_LINK_IDS_REFUSED);
+      const size = file.sizeBytes;
+      const request: FileLinkRequest = {
+        tool,
+        ids,
+        fileName: safeFileName(file.fileName),
+        contentType: typeof file.contentType === 'string' && file.contentType !== '' ? file.contentType : 'application/octet-stream',
+        ...(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? { sizeBytes: size } : {}),
+      };
+      if (leaksSecret(request, redactor)) throw new Error(FILE_LINK_KEY_REFUSED);
+      let link: FileLinkResult;
+      try {
+        link = await host({ ...request, ids: { ...ids } });
+      } catch {
+        throw new Error(FILE_LINK_REFUSED);
+      }
+      if (!link || typeof link.url !== 'string' || typeof link.expiresAt !== 'string') throw new Error(FILE_LINK_REFUSED);
+      return { url: link.url, expiresAt: link.expiresAt };
+    };
+  };
+
+  /** The scope of one call: a fresh one per call, with or without a host policy. */
+  const scopeFor = (context: GatewayCallContext | undefined, fileLinks?: CallFileLinks) => ({
+    ...(policy ? { policy } : {}),
+    redactor,
+    caller: contextValue(context?.caller, redactor),
+    // Our own id for the call: the host's request id is its text, and is not written to the audit.
+    requestId: randomUUID(),
+    offeredTools,
+    gateway: true,
+    ...(fileLinks ? { fileLinks } : {}),
+  });
 
   return {
     /** Tools enabled on this instance (tools the host's policy disables are left out). */
@@ -952,32 +1108,81 @@ function buildPleoGateway(options: PleoGatewayOptions, apiKey: string, redactor:
     callTool(toolName: string, input: GatewayJsonObject = {}, context?: GatewayCallContext): Promise<GatewayToolResult> {
       // Every call in a scope of its own, with or without a host policy.
       return runInCallScope(
-        {
-          ...(policy ? { policy } : {}),
-          redactor,
-          caller: contextValue(context?.caller, redactor),
-          // Our own id for the call: the host's request id is its text, and is not written to the audit.
-          requestId: randomUUID(),
-          offeredTools,
-        },
+        scopeFor(context, fileLinksFor(toolName)),
         // A successful result is already redacted as data by normalizeResult, and its JSON text is built from that
         // data: it is not redacted again as text, which could break the JSON. An error result is our own text, and
         // is redacted as a whole.
         () =>
           runCall(toolName, input).then(result => {
+            // Images are set aside and put back unchanged afterwards: their bytes are checked for the key on their own.
+            const { shown, ...textOnly } = result;
             // The failure metadata is checked again after redaction: an id that redaction changed is dropped.
             const final = withFailureInForm(
-              result.isError ? (redactDeep(result, redactor) as GatewayToolResult) : result,
+              textOnly.isError ? (redactDeep(textOnly, redactor) as GatewayToolResult) : textOnly,
             );
             // The sink check, as the very last step: a result that holds a piece of the key anywhere, outer fields
             // and the JSON text included, is withheld whole. A withheld batch never reads as if nothing happened.
-            if (!leaksSecret(final, redactor)) return final;
+            if (!leaksSecret(final, redactor)) {
+              const images = final.isError ? [] : imagesWithoutKey(shown, redactor);
+              return images.length > 0 ? { ...final, shown: images } : final;
+            }
             const name = typeof toolName === 'string' ? canonicalToolName(toolName) : '';
             return BATCH_GATEWAY_TOOLS.has(name) ? withheldBatchResult() : withheldResult();
           }),
       );
     },
+    /**
+     * Open a file as a stream, for a link made through `fileLinks`: the tool and the ids the host got in its hook.
+     * Checked and audited as a call of that tool with the ids as its input: the tool must be enabled on the instance
+     * and the ids must pass its input schema. The receipt is read again, so the link to the file is a fresh one. An
+     * error result is redacted and in the same form as callTool's.
+     */
+    openFile(toolName: string, ids: Record<string, string>, context?: GatewayCallContext): Promise<GatewayOpenedFile> {
+      return runInCallScope(scopeFor(context), () => openFileCall(toolName, ids));
+    },
   };
+
+  /** An error result of openFile in final form: redacted, its metadata in form, and the sink check last. */
+  function refusedFile(result: GatewayToolResult): { ok: false; result: GatewayToolResult } {
+    const final = withFailureInForm(redactDeep(result, redactor) as GatewayToolResult);
+    return { ok: false, result: leaksSecret(final, redactor) ? withheldResult() : final };
+  }
+
+  async function openFileCall(toolName: string, ids: Record<string, string>): Promise<GatewayOpenedFile> {
+    try {
+      const name = typeof toolName === 'string' ? canonicalToolName(toolName) : '';
+      const opener = GATEWAY_TOOL_NAMES.includes(name) ? FILE_OPENERS.get(name) : undefined;
+      const tool = opener ? handlers.get(name) : undefined;
+      if (!opener || !tool) {
+        // The name is the caller's text: not repeated.
+        await writeAuditEvent({ tool: UNKNOWN_TOOL, action: 'rejected', reason: 'openFile: not a tool that shows files' });
+        return refusedFile(errorResult('openFile: the tool does not show files.'));
+      }
+      const checked = fileLinkIdsInForm(ids);
+      const parsed = checked ? tool.inputSchema.safeParse(checked) : undefined;
+      if (!parsed?.success) {
+        await writeAuditEvent({ tool: name, action: 'rejected', reason: 'invalid input' });
+        return refusedFile(errorResult('Invalid input for openFile: the ids the tool gave to fileLinks are required.'));
+      }
+      const input = parsed.data as Record<string, unknown>;
+      // The tool's policy (a disabled tool is refused) and its audit records, as for a call of the tool.
+      const opened = await runAuditedTool(name, input, () => opener(client, input));
+      // The name and type go to the person's browser as headers: one that holds a piece of the key is replaced by a
+      // fixed value built from nothing. The bytes are checked as they stream.
+      const fileName = safeFileName(opened.fileName);
+      const contentType = typeof opened.contentType === 'string' && opened.contentType !== '' ? opened.contentType : 'application/octet-stream';
+      const size = opened.sizeBytes;
+      return {
+        ok: true,
+        body: streamWithoutKey(opened.body, redactor),
+        fileName: leaksSecret(fileName, redactor) ? safeFileName('') : fileName,
+        contentType: leaksSecret(contentType, redactor) ? 'application/octet-stream' : contentType,
+        ...(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? { sizeBytes: size } : {}),
+      };
+    } catch (error) {
+      return refusedFile(errorResult(formatUnknownError(error), failureMetadata(error)));
+    }
+  }
 
   async function runCall(toolName: string, input: GatewayJsonObject): Promise<GatewayToolResult> {
     try {
@@ -997,7 +1202,9 @@ function buildPleoGateway(options: PleoGatewayOptions, apiKey: string, redactor:
       }
 
       const result = await tool.handler(parsed.data as Record<string, unknown>);
+      const images = imagesOf(result);
       const normal = normalizeResult(result, redactor, SUMMARIES.get(name) ?? 'Pleo gateway result.');
+      if (images) return { ...normal, shown: [...images] };
       // A batch in which every row certainly failed is an error, with its outcome per row kept for the host's log.
       const batch = BATCH_GATEWAY_TOOLS.has(name) ? batchOutcomeOf(result) : undefined;
       return batch && batchChangedNothing(batch) ? { ...normal, isError: true } : normal;
@@ -1074,6 +1281,45 @@ function redactDeep(value: unknown, redactor: SecretRedactor, depth = 0): unknow
       // The whole value of a credential-named field, whatever its type: a list or an object under it is a credential too.
       isCredentialField(key) && entry !== null && entry !== undefined ? REDACTION_MARKER : redactDeep(entry, redactor, depth + 1),
     ]),
+  );
+}
+
+/**
+ * The images of an answer that may leave: JPEG or PNG blocks in form, copied, and none whose bytes (or base64) hold
+ * a whole secret of the instance. Image bytes are not text, so a short piece of the key is not looked for.
+ */
+function imagesWithoutKey(shown: GatewayToolResult['shown'], redactor: SecretRedactor): GatewayImageContent[] {
+  if (!Array.isArray(shown)) return [];
+  const images: GatewayImageContent[] = [];
+  for (const block of shown) {
+    if (!block || block.type !== 'image' || typeof block.data !== 'string') continue;
+    if (block.mimeType !== 'image/jpeg' && block.mimeType !== 'image/png') continue;
+    if (redactor.matchesWhole(block.data) || redactor.matchesWhole(Buffer.from(block.data, 'base64').toString('latin1'))) continue;
+    images.push({ type: 'image', data: block.data, mimeType: block.mimeType });
+  }
+  return images;
+}
+
+/**
+ * The file's bytes as they arrive, stopped (STREAM_KEY_REFUSED) before the chunk that would complete a whole secret
+ * of the instance is passed on. The key is printable ASCII, so it is looked for in the bytes as Latin-1 text, across
+ * chunk boundaries.
+ */
+function streamWithoutKey(body: ReadableStream<Uint8Array>, redactor: SecretRedactor): ReadableStream<Uint8Array> {
+  const keep = Math.max(redactor.longestSecret() - 1, 0);
+  let tail = '';
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        const text = tail + Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString('latin1');
+        if (redactor.matchesWhole(text)) {
+          controller.error(new Error(STREAM_KEY_REFUSED));
+          return;
+        }
+        tail = keep > 0 ? text.slice(-keep) : '';
+        controller.enqueue(chunk);
+      },
+    }),
   );
 }
 

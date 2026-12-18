@@ -16,6 +16,7 @@ import type { PleoClient } from '../pleo/client.js';
 import { pathParam } from '../pleo/requests.js';
 import { dataOf, given } from './pleo-actions.js';
 import { runAuditedTool } from './pleo.js';
+import { receiptFileFields, receiptFiles, receiptsForPleo } from './pleo-receipts.js';
 
 /*
  * Changes in batch (src/batch.ts): many rows of one everyday change in one call. Pleo's external API has no batch
@@ -34,7 +35,6 @@ const uuidSchema = z.string().trim().uuid();
 const shortText = z.string().trim().min(1).max(255);
 const countrySchema = z.string().trim().regex(/^[A-Z]{2}$/, 'a two-letter country code such as DK');
 const currencySchema = z.string().trim().regex(/^[A-Z]{3}$/, 'a three-letter currency code such as DKK');
-const receiptSchema = z.string().trim().min(16).max(14_000_000).regex(/^[A-Za-z0-9+/=\s]+$/, 'base64 text');
 
 /** The most receipt rows per call: each carries up to 5 files of about 10 MB, so far fewer rows than the others. */
 export const RECEIPT_BATCH_MAX = 20;
@@ -62,7 +62,7 @@ const attachReceiptRow = z.strictObject({
   performedAt: z.string().trim().datetime({ offset: true }).optional(),
   settledAt: z.string().trim().datetime({ offset: true }).optional(),
   email: z.string().trim().email().optional(),
-  receipts: z.array(receiptSchema).min(1).max(5),
+  ...receiptFileFields,
   tagIds: z.array(uuidSchema).max(20).optional(),
 });
 
@@ -259,7 +259,7 @@ export function registerPleoBatches(server: McpServer, client: PleoClient): void
   batch(
     'pleo_attach_receipts',
     'Attach Receipts To Pleo Card Purchases',
-    "Attach receipt files (base64) and optionally tags to many card purchases, each as attach_receipt does for one: found by amount in minor units, currency, the card's last four digits, the merchant name, and when it was made or settled. When Pleo finds no matching purchase, the receipt goes to the receipt inbox; each row's result says which (receiptStatus). Requires accounting-entries:write.",
+    "Attach receipt files (PDF, PNG, JPEG or HEIC, at most 10 MB each, as base64 in contentBase64 or receipts) and optionally tags to many card purchases, each as attach_receipt does for one: found by amount in minor units, currency, the card's last four digits, the merchant name, and when it was made or settled. When Pleo finds no matching purchase, the receipt goes to the receipt inbox; each row's result says which (receiptStatus). Requires accounting-entries:write.",
     attachReceiptRow,
     items =>
       run(
@@ -278,7 +278,7 @@ export function registerPleoBatches(server: McpServer, client: PleoClient): void
                   settled_at: item.settledAt,
                   email: item.email,
                 },
-                given({ receipts: item.receipts.map(receipt => receipt.replace(/\s+/g, '')), tags: item.tagIds }),
+                given({ receipts: receiptFiles(item), tags: item.tagIds }),
               ),
             ),
           );
@@ -288,7 +288,12 @@ export function registerPleoBatches(server: McpServer, client: PleoClient): void
           };
         },
         // As attach_receipt: Pleo needs a time to find the purchase.
-        item => (item.performedAt || item.settledAt ? undefined : 'give performedAt or settledAt, so Pleo can find the purchase'),
+        item => {
+          if (!item.performedAt && !item.settledAt) return 'give performedAt or settledAt, so Pleo can find the purchase';
+          // Every file of every row is checked before any row is sent.
+          const files = receiptsForPleo(item);
+          return files.ok ? undefined : files.message;
+        },
       ),
   );
 }
