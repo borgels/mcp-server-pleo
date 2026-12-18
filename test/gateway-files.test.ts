@@ -96,9 +96,9 @@ describe('get_receipt in the gateway', () => {
     expect(JSON.stringify(result)).not.toContain('secret-signature');
     expect(result.shown).toEqual([{ type: 'image', mimeType: 'image/png', data: Buffer.from(PNG).toString('base64') }]);
     // Pleo's file link gets no credentials.
-    const file = seen.find(request => request.url.startsWith(FILES))!;
+    const file = seen.find(request => new URL(request.url).origin === FILES)!;
     expect(file.headers).toEqual({});
-    expect(seen.filter(request => request.url.startsWith(BASE))[0]!.headers.Authorization).toMatch(/^Basic /);
+    expect(seen.filter(request => new URL(request.url).origin === BASE)[0]!.headers.Authorization).toMatch(/^Basic /);
   });
 
   it("shows Pleo's thumbnail of a PDF, and nothing when there is none", async () => {
@@ -139,7 +139,7 @@ describe('openFile', () => {
     expect(opened).toMatchObject({ fileName: 'pleo-receipt.pdf', contentType: 'application/pdf', sizeBytes: bytes.byteLength });
     const read = await readStreamUpTo(opened.body, 1_000_000);
     expect(Buffer.from(read!).toString('base64')).toBe(PDF_BASE64);
-    expect(seen.find(request => request.url.startsWith(FILES))!.headers).toEqual({});
+    expect(seen.find(request => new URL(request.url).origin === FILES)!.headers).toEqual({});
   });
 
   it('stops a file whose bytes hold the key', async () => {
