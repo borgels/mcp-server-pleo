@@ -144,7 +144,9 @@ export class PleoClient {
     } catch {
       throw new Error('Pleo gave no usable link to the file.');
     }
-    if (!(url.protocol === 'https:' || (url.protocol === 'http:' && isLocalHost(url.hostname))) || url.username || url.password) {
+    // Loopback http only when the API itself is on loopback (local mocks and tests), never next to the real API.
+    const loopbackAllowed = isLocalHost(new URL(this.baseUrl).hostname) && url.protocol === 'http:' && isLocalHost(url.hostname);
+    if (!(url.protocol === 'https:' || loopbackAllowed) || url.username || url.password) {
       throw new Error('Pleo gave a link to the file that is not https; it is not opened.');
     }
     let response: Response;
@@ -161,7 +163,7 @@ export class PleoClient {
       await discardBody(response);
       throw new Error(`Pleo's file storage did not give the file (HTTP ${response.status}).`);
     }
-    const contentType = response.headers.get('content-type')?.trim();
+    const contentType = cleanContentType(response.headers.get('content-type'));
     const length = Number(response.headers.get('content-length') ?? '');
     return {
       body: response.body,
@@ -305,6 +307,13 @@ function appendQueryValue(searchParams: URLSearchParams, key: string, value: unk
   }
 
   searchParams.append(key, String(value));
+}
+
+/** A MIME type without parameters, lower-cased, or undefined when it is not a plain `type/subtype`. */
+export function cleanContentType(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const type = value.split(';')[0]!.trim().toLowerCase();
+  return /^[a-z]+\/[a-z0-9.+-]+$/.test(type) ? type : undefined;
 }
 
 function trimTrailingSlash(value: string): string {

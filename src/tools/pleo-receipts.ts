@@ -12,7 +12,7 @@ import {
   type FileType,
   type InlineImage,
 } from '../attachments.js';
-import type { PleoClient } from '../pleo/client.js';
+import { cleanContentType, type PleoClient } from '../pleo/client.js';
 import { pathParam } from '../pleo/requests.js';
 import { currentFileLinks, inGatewayCall } from '../pleo/scope.js';
 
@@ -157,8 +157,7 @@ async function readReceipt(client: PleoClient, ids: ReceiptIds, fileType = ids.f
 
 /** The receipt's type and size as Pleo gives them, and a name for the download (Pleo has none). */
 function fileMetadata(receipt: Record<string, unknown>): { fileName: string; contentType: string; sizeBytes?: number } {
-  const given = typeof receipt.mimeType === 'string' ? receipt.mimeType.trim().toLowerCase() : '';
-  const contentType = given !== '' && given !== 'unknown' && /^[a-z]+\/[a-z0-9.+-]+$/.test(given) ? given : 'application/octet-stream';
+  const contentType = cleanContentType(receipt.mimeType) ?? 'application/octet-stream';
   const extension = EXTENSION_OF[contentType];
   const size = receipt.sizeInBytes;
   return {
@@ -255,7 +254,8 @@ export async function openReceipt(client: PleoClient, ids: ReceiptIds): Promise<
   return {
     body: opened.body,
     fileName: metadata.fileName,
-    contentType: metadata.contentType === 'application/octet-stream' && opened.contentType ? opened.contentType : metadata.contentType,
+    // Both are clean `type/subtype` values (cleanContentType), or application/octet-stream.
+    contentType: metadata.contentType === 'application/octet-stream' ? (cleanContentType(opened.contentType) ?? metadata.contentType) : metadata.contentType,
     ...(sizeBytes === undefined ? {} : { sizeBytes }),
   };
 }

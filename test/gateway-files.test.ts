@@ -172,6 +172,56 @@ describe('openFile', () => {
   });
 });
 
+describe('openFile: what comes back from the file storage', () => {
+  /** Pleo's API with a receipt of `mimeType`, and the file storage answering with `file`. */
+  function storage(mimeType: string, file: () => Response, link = `${FILES}/file?sig=x`) {
+    return vi.fn<typeof fetch>(async input => {
+      const url = new URL(String(input));
+      if (url.origin === BASE) return jsonResponse({ data: { id: RECEIPT, mimeType, sizeInBytes: 9, url: link } });
+      return file();
+    });
+  }
+
+  it('cleans the type of the file: no parameters, lower case, and only a plain type/subtype', async () => {
+    const pdf = Buffer.from('%PDF-1.4\n');
+    const withParameter = storage('UNKNOWN', () => new Response(pdf, { headers: { 'content-type': 'Application/PDF; charset=binary' } }));
+    const opened = await gateway(withParameter).openFile('get_receipt', ids);
+    expect(opened).toMatchObject({ ok: true, fileName: 'pleo-receipt', contentType: 'application/pdf' });
+
+    const odd = storage('UNKNOWN', () => new Response(pdf, { headers: { 'content-type': 'not a type' } }));
+    expect(await gateway(odd).openFile('get_receipt', ids)).toMatchObject({ ok: true, contentType: 'application/octet-stream' });
+
+    const fromPleo = storage('IMAGE/PNG; q=1', () => new Response(PNG, { headers: { 'content-type': 'text/plain' } }));
+    expect(await gateway(fromPleo).openFile('get_receipt', ids)).toMatchObject({ ok: true, fileName: 'pleo-receipt.png', contentType: 'image/png' });
+  });
+
+  it('refuses a redirect from the file storage, and does not follow it', async () => {
+    for (const status of [301, 302, 307, 308]) {
+      const fetchImpl = storage('application/pdf', () => new Response(null, { status, headers: { location: 'https://elsewhere.example.test/x' } }));
+      const opened = await gateway(fetchImpl).openFile('get_receipt', ids);
+      expect(opened.ok, String(status)).toBe(false);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(fetchImpl.mock.calls.every(([input]) => new URL(String(input)).hostname !== 'elsewhere.example.test')).toBe(true);
+      expect(fetchImpl.mock.calls[1]![1]?.redirect).toBe('manual');
+    }
+  });
+
+  it('opens a loopback http link only when the API itself is on loopback', async () => {
+    const pdf = () => new Response(Buffer.from('%PDF-1.4\n'));
+    const remote = storage('application/pdf', pdf, 'http://127.0.0.1:9/file');
+    expect((await gateway(remote).openFile('get_receipt', ids)).ok).toBe(false);
+    expect(remote).toHaveBeenCalledTimes(1);
+
+    const local = vi.fn<typeof fetch>(async input =>
+      new URL(String(input)).pathname.startsWith('/v1/')
+        ? jsonResponse({ data: { id: RECEIPT, mimeType: 'application/pdf', sizeInBytes: 9, url: 'http://127.0.0.1:9/file' } })
+        : pdf(),
+    );
+    const opened = await createPleoGateway({ apiKey: KEY, baseUrl: 'http://127.0.0.1:8', fetchImpl: local }).openFile('get_receipt', ids);
+    expect(opened.ok).toBe(true);
+  });
+});
+
 describe('attach_receipt', () => {
   const purchase = { amount: 12500, currency: 'DKK', cardLastFourDigits: '1234', merchantName: 'Kontorforsyning', settledAt: '2026-11-20T10:00:00Z' };
 
