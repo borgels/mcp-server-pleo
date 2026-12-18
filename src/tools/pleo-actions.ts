@@ -3,7 +3,9 @@ import { z } from 'zod/v4';
 import { DESTRUCTIVE_TOOL_ANNOTATIONS, READ_TOOL_ANNOTATIONS, UPDATE_TOOL_ANNOTATIONS } from '../pleo/capabilities.js';
 import { paginationQuery, type PleoClient } from '../pleo/client.js';
 import { pathParam } from '../pleo/requests.js';
+import { imagesOf, withImages } from '../attachments.js';
 import { jsonToolResult, runAuditedTool } from './pleo.js';
+import { getReceipt, getReceiptInput, receiptFileFields, receiptSearchAnswer, receiptsForPleo } from './pleo-receipts.js';
 
 /*
  * The rest of Pleo's current external API as named tools: accounting entries and their receipts, tags, tax codes,
@@ -36,8 +38,6 @@ const pagination = {
 const metadataSchema = z.record(z.string(), z.string().max(1000)).optional();
 const countrySchema = z.string().trim().regex(/^[A-Z]{2}$/, 'a two-letter country code such as DK');
 const currencySchema = z.string().trim().regex(/^[A-Z]{3}$/, 'a three-letter currency code such as DKK');
-/** A receipt file as base64: at most about 10 MB each. */
-const receiptSchema = z.string().trim().min(16).max(14_000_000).regex(/^[A-Za-z0-9+/=\s]+$/, 'base64 text');
 
 /** The `data` of a Pleo answer `{ data: ... }`, or the answer itself. */
 export function dataOf(answer: unknown): Record<string, unknown> {
@@ -133,26 +133,30 @@ export function registerPleoActions(server: McpServer, client: PleoClient): void
       after: cursorSchema,
       limit: z.number().int().min(1).max(500).default(50),
     },
-    input =>
-      client.post(
-        '/v1/accounting-entries/receipts:search',
-        { company_id: input.companyId, before: input.before, after: input.after, limit: input.limit },
-        given({ accountingEntryIds: input.accountingEntryIds, employeeIds: input.employeeIds, includeDeleted: input.includeDeleted }),
+    async input =>
+      receiptSearchAnswer(
+        await client.post(
+          '/v1/accounting-entries/receipts:search',
+          { company_id: input.companyId, before: input.before, after: input.after, limit: input.limit },
+          given({ accountingEntryIds: input.accountingEntryIds, employeeIds: input.employeeIds, includeDeleted: input.includeDeleted }),
+        ),
       ),
   );
 
-  read(
+  // The receipt as a link (src/tools/pleo-receipts.ts): a small image is shown next to it in the gateway.
+  server.registerTool(
     'pleo_get_receipt',
-    'Get Pleo Receipt',
-    'One receipt of an accounting entry, with a link to the file that works for a short time. Requires accounting-entries:read.',
     {
-      accountingEntryId: uuidSchema,
-      receiptId: uuidSchema,
-      fileType: z.enum(['EMBED', 'ORIGINAL', 'THUMBNAIL', 'PREVIEW']).optional(),
+      title: 'Get Pleo Receipt',
+      description:
+        'One receipt of an accounting entry, with a link to the file that works for a short time; a small image of the receipt is shown when there is one. Requires accounting-entries:read.',
+      inputSchema: getReceiptInput as z.ZodRawShape,
+      annotations: READ_TOOL_ANNOTATIONS,
     },
-    input =>
-      client.get(`/v1/accounting-entries/${pathParam(input.accountingEntryId)}/receipts/${pathParam(input.receiptId)}`, {
-        file_type: input.fileType,
+    async (input: Record<string, unknown>) =>
+      runAuditedTool('pleo_get_receipt', input, async () => {
+        const data = await getReceipt(client, input as unknown as Parameters<typeof getReceipt>[1]);
+        return withImages(jsonToolResult(data), imagesOf(data) ?? []);
       }),
   );
 
@@ -479,7 +483,7 @@ export function registerPleoActions(server: McpServer, client: PleoClient): void
   change(
     'pleo_attach_receipt',
     'Attach Receipt To Pleo Card Purchase',
-    'Attach one or more receipt files (base64) and optionally tags to a card purchase, found by its amount in minor units, currency, the card\'s last four digits, the merchant name, and when it was made or settled. When Pleo finds no matching purchase, the receipt goes to the receipt inbox; the answer says which (receiptStatus). Requires accounting-entries:write.',
+    'Attach a receipt file (PDF, PNG, JPEG or HEIC, at most 10 MB, as base64 in contentBase64; up to 5 files in receipts) and optionally tags to a card purchase, found by its amount in minor units, currency, the card\'s last four digits, the merchant name, and when it was made or settled. When Pleo finds no matching purchase, the receipt goes to the receipt inbox; the answer says which (receiptStatus). Pleo\'s API takes receipts for card purchases only, not for out-of-pocket expenses. Requires accounting-entries:write.',
     {
       amount: z.number().int(),
       currency: currencySchema,
@@ -488,11 +492,14 @@ export function registerPleoActions(server: McpServer, client: PleoClient): void
       performedAt: z.string().trim().datetime({ offset: true }).optional(),
       settledAt: z.string().trim().datetime({ offset: true }).optional(),
       email: z.string().trim().email().optional(),
-      receipts: z.array(receiptSchema).min(1).max(5),
+      ...receiptFileFields,
       tagIds: z.array(uuidSchema).max(20).optional(),
     },
     async input => {
       if (!input.performedAt && !input.settledAt) throw new Error('Give performedAt or settledAt, so Pleo can find the purchase.');
+      // Every file checked before anything is sent; the message is ours and never repeats a file.
+      const files = receiptsForPleo(input);
+      if (!files.ok) throw new Error(files.message);
       const record = dataOf(
         await client.post(
           '/v2/accounting-entries:enrich',
@@ -505,7 +512,7 @@ export function registerPleoActions(server: McpServer, client: PleoClient): void
             settled_at: input.settledAt,
             email: input.email,
           },
-          given({ receipts: input.receipts.map((r: string) => r.replace(/\s+/g, '')), tags: input.tagIds }),
+          given({ receipts: files.receipts, tags: input.tagIds }),
         ),
       );
       const status = typeof record.receiptStatus === 'string' ? record.receiptStatus : 'UNKNOWN';

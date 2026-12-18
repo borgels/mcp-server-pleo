@@ -15,7 +15,7 @@ const result = await gateway.callTool('search_employees', { companyId }, { calle
 
 The module exports:
 
-- `createPleoGateway({ apiKey, baseUrl?, fetchImpl?, timeoutMs?, policy? })`.
+- `createPleoGateway({ apiKey, baseUrl?, fetchImpl?, timeoutMs?, policy?, fileLinks? })`.
   `apiKey` is the customer's standalone Pleo API key, sent as Basic auth. It
   is required and never read from `PLEO_API_KEY`; the gateway has no OAuth
   access-token option and never reads `PLEO_ACCESS_TOKEN` (the stdio and HTTP
@@ -64,7 +64,7 @@ The module exports:
 | `search_accounting_entries` | read | no | `POST /v1/accounting-entries:search`; with `withNames` also `GET /v2/employees`, `GET /v1/teams`, `POST /v1/chart-of-accounts:search`, `POST /v0/tax-codes:search`, `POST /v0/tags:search`, `GET /v0/tag-groups` |
 | `get_accounting_entry` | read | no | `GET /v1/accounting-entries/:id` |
 | `search_receipts` | read | no | `POST /v1/accounting-entries/receipts:search` |
-| `get_receipt` | read | no | `GET /v1/accounting-entries/:id/receipts/:id` |
+| `get_receipt` | read | no | `GET /v1/accounting-entries/:id/receipts/:id` (and the file at the link Pleo gives, without credentials) |
 | `list_tag_groups` | read | no | `GET /v0/tag-groups` |
 | `search_tags` | read | no | `POST /v0/tags:search` |
 | `get_tag_group_usage` | read | no | `GET /v0/tag-groups/:id/usage` |
@@ -111,6 +111,39 @@ The module exports:
 | `create_tags` | write | no | `POST /v0/tag-groups/:id/tags` per row |
 | `update_tags` | write | no | `GET /v0/tags/:id`, `PUT /v0/tags/:id` per row |
 | `attach_receipts` | write | no | `POST /v2/accounting-entries:enrich` per row |
+
+**Receipts as files.** A file goes in and comes out the same way as in every
+`borgels/mcp-server-*` (`src/attachments.ts`, shared with the server
+template):
+
+- In: `attach_receipt` carries `file: { field: 'contentBase64', nameField:
+  'fileName', typeField: 'contentType', maxBytes: 10485760, types: ['pdf',
+  'png', 'jpeg', 'heic'] }` in the catalog, so a host can fill those fields
+  itself (a file it copies from another system, an upload of its own). Every
+  file, also the older `receipts` list (up to 5 base64 files) and each row of
+  `attach_receipts`, is checked with `decodeFileInput` before anything is
+  sent: strict base64, at most 10 MB, PDF, PNG, JPEG or HEIC by its first
+  bytes, and a given `contentType` must name the same type. Pleo's API takes
+  receipts on card purchases only (`POST /v2/accounting-entries:enrich`); it
+  has no public endpoint for a receipt on an out-of-pocket expense.
+- Out: pass `fileLinks` to `createPleoGateway`. `get_receipt` then calls it
+  with `{ tool: 'get_receipt', ids: { accountingEntryId, receiptId,
+  fileType? }, fileName, contentType, sizeBytes? }` and answers with the
+  receipt's record without Pleo's own signed link, and `file: { fileName,
+  contentType, sizeBytes?, url, expiresAt }` with the host's link. Without the
+  hook `get_receipt` is refused (`FILE_LINKS_UNAVAILABLE`); `search_receipts`
+  leaves Pleo's links out too. A receipt that is a JPEG or PNG of at most
+  100 KB, or else Pleo's thumbnail of it, is also in the result's `shown` as
+  an image. When the link is opened, `gateway.openFile('get_receipt', ids,
+  context)` reads the receipt again and returns `{ ok: true, body, fileName,
+  contentType, sizeBytes? }`, a stream from Pleo's file storage (checked and
+  audited as a call of `get_receipt`), or `{ ok: false, result }`. Pleo's
+  file link gets no credentials, only https is followed and redirects are
+  refused. Nothing is kept, and no file, base64 or file name is written to an
+  audit record.
+
+On the MCP server, which has no host, `get_receipt` answers as Pleo does,
+with Pleo's link to the file.
 
 **Changes in batch.** A batch tool carries `batch: { itemsField: 'items',
 maxItems, rowTool, itemLogFields }` in the catalog: `rowTool` is the single
